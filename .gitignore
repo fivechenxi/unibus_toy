@@ -19,5 +19,9 @@ Thumbs.db
 *.test
 coverage.out
 
+# Rust
+/target/
+Cargo.lock
+
 # Logs
 *.log
