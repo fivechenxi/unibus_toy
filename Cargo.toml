@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ub-error",
+    "crates/ub-wire",
+    "crates/ub-fabric",
+    "crates/ub-control",
+    "bins/unibusd",
+    "bins/unibusctl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal crates
+ub-error  = { path = "crates/ub-error" }
+ub-wire   = { path = "crates/ub-wire" }
+ub-fabric = { path = "crates/ub-fabric" }
+ub-control = { path = "crates/ub-control" }
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+
+# Buffer
+bytes = "1"
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Serialization (config only)
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+
+# Sync primitives
+parking_lot = "0.12"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# HTTP (admin server)
+axum = "0.8"
+
+# HTTP client (unibusctl)
+reqwest = { version = "0.12", features = ["json"] }
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Random
+rand = "0.8"
+
+# JSON
+serde_json = "1"
