@@ -15,7 +15,7 @@
 
 | 交付物 | 说明 |
 |---|---|
-| `ub-fabric` crate | `Fabric` / `Listener` / `Session` trait + UDP / TCP / UDS 三种实现 |
+| `ub-fabric` crate | `Fabric` / `Listener` / `Session` trait + **TCP / UDP / UDS** 实现；**可选** `rdma` feature 走 **libibverbs（RoCE 数据面）**；`FabricSelector` 负责 **类型选择与 fallback** |
 | `ub-control` crate | 控制面 TCP 服务、HELLO 握手、心跳、节点状态机、MEMBER_UP/DOWN 广播 |
 | `ub-wire` crate（骨架） | 通用帧头编解码；M1 仅需控制面消息，数据面扩展头 M2 补全 |
 | `unibusd` binary | 读 YAML 配置、拉起 tokio runtime、组装 `ub-control` + `ub-fabric` |
@@ -44,7 +44,7 @@ unibus_toy/
 ├── Cargo.toml                  # workspace root
 ├── crates/
 │   ├── ub-wire/                # 帧编解码（M1 仅控制面消息）
-│   ├── ub-fabric/              # Fabric trait + UDP/TCP/UDS 实现
+│   ├── ub-fabric/              # Fabric + TCP/UDP/UDS；可选 rdma；selector / fallback
 │   ├── ub-control/             # 控制面逻辑（节点表、心跳、状态机）
 │   └── ub-error/               # UbError 公共定义
 ├── bins/
@@ -275,7 +275,8 @@ pub type PeerAddr = std::net::SocketAddr;
 
 #[async_trait]
 pub trait Fabric: Send + Sync {
-    fn kind(&self) -> &'static str;   // "udp" | "tcp" | "uds"
+    /// "tcp" | "udp" | "uds" | "rdma"（RoCE 数据路径，见 §5.6）
+    fn kind(&self) -> &'static str;
 
     /// 绑定本地地址开始监听
     async fn listen(&self, local: PeerAddr) -> Result<Box<dyn Listener>, UbError>;
@@ -309,13 +310,17 @@ pub trait Session: Send {
 ```
 ub-fabric/
 ├── src/
-│   ├── lib.rs          # Fabric / Listener / Session trait 导出
+│   ├── lib.rs          # Fabric / Listener / Session trait 导出 + FabricKind
 │   ├── tcp.rs          # TcpFabric / TcpListener / TcpSession
-│   ├── udp.rs          # UdpFabric（M1 控制面不用，M2 数据面用）
-│   └── uds.rs          # UdsFabric（Unix Domain Socket，测试方便）
+│   ├── udp.rs          # UdpFabric / UdpListener / UdpSession（见 §5.5）
+│   ├── uds.rs          # UdsFabric（Unix Domain Socket，测试方便）
+│   ├── selector.rs     # FabricSelector / FallbackFabric（见 §5.7）
+│   └── rdma.rs         # 仅 `feature = "rdma"`：libibverbs 封装（见 §5.6）
+├── build.rs            # 可选：rdma feature 时 probe libibverbs
+└── Cargo.toml          # optional rdma-sys / 链接 libibverbs + librdmacm
 ```
 
-M1 控制面推荐 TCP；UDP 和 UDS 骨架在 M1 写好 trait，但实现可以桩（`unimplemented!()`），M2 数据面时补全。
+**M1 控制面**仍推荐 **TCP**（§9）。**UDP fabric** 在 M1 要求 **实现完整**（便于单测 fabric trait、与 M2 数据面衔接）；**RoCE/libibverbs** 在 M1 作为 **可选编译目标 + 设计落地**，默认 feature 关闭，避免无 RDMA 网卡环境无法 `cargo build`。
 
 ### 5.3 TCP 实现细节
 
@@ -378,6 +383,115 @@ impl Listener for TcpAcceptor {
 ### 5.4 UDS 实现（同结构，测试用）
 
 `UnixFabric` / `UnixAcceptor` / `UnixSession` 实现与 TCP 相同，只是底层换成 `tokio::net::UnixListener` / `tokio::net::UnixStream`，peer addr 用路径字符串 hash 成 `SocketAddr` 做标识（或直接改 trait 的 PeerAddr 为 enum，M1 取舍：暂时用 `127.0.0.1:0` 占位，日志打路径字符串即可）。
+
+### 5.5 UDP 实现细节（M1 必交付实现，非桩）
+
+UDP 无连接、无可靠字节流，本设计在 **fabric 层** 仍提供与 TCP 相同的 **`Session::send/recv` 消息边界**，便于 `ub-control` / 未来 `ub-transport` 共享同一抽象。
+
+#### 5.5.1 报文格式（单 datagram = 一条消息）
+
+与 TCP 相同：**一条逻辑消息** = 一个 UDP 载荷，结构为：
+
+```text
+[ 4 B u32_le payload_len ][ payload_len 字节 ]
+```
+
+约束：
+
+- `4 + payload_len <= data.mtu`（默认 **1400**，与 REQUIREMENTS / 总设计一致），否则 `send` 返回 `UbError::PayloadTooLarge`，由上层（M2 传输层）分片，**fabric 不负责跨 UDP 分片**。
+- 控制面若未来走 UDP（不推荐），单条消息也应满足上述上限。
+
+#### 5.5.2 `UdpFabric` / `UdpListener` / `UdpSession`
+
+- **`UdpFabric::listen(local)`**  
+  - `tokio::net::UdpSocket::bind(local)`，得到 `Arc<UdpSocket>`。  
+  - `UdpListener` 内持有该 `Arc`，`accept()` **循环** `recv_from`：每收到一个合法 `[len][payload]` 且 `len` 与 UDP 载荷长度一致，为 **对端 `SocketAddr`** 交付一条逻辑上的 **`UdpSession`**（实现可选用 `mpsc` 把 datagram 投递到该 peer 专属任务，使 `Session::recv` 仅从队列取，从而 **同一 peer 多条并发入站** 仍保持消息边界）。
+
+- **`UdpFabric::dial(peer)`**  
+  - 绑定 `0.0.0.0:0`（或配置 `data.bind`），`Arc<UdpSocket>`。  
+  - `UdpSession { socket, peer }`：`send` 使用 `send_to(peer, ...)`；`recv` 使用 `recv_from`，**仅接受 `from == peer` 的 datagram**，其余丢弃并计数 `udp_stray_datagrams`（可观测）。
+
+- **可选优化**：Linux 上对 `UdpSocket` 调用 `connect(peer)`，之后用 `send`/`recv`，由内核丢弃非对端包，减少用户态过滤。
+
+#### 5.5.3 与 TCP 的差异（实现注意）
+
+| 项 | TCP Session | UDP Session |
+|---|---|---|
+| 连接语义 | 已建立双向流 | 逻辑对由 `(local_bind, remote)` 约定 |
+| 半包 | 不存在（length-prefix 一次读满） | 不存在（一 datagram 一消息） |
+| 丢包/乱序 | 由 TCP 解决 | **M1 fabric 不解决**；M2 `ub-transport` 用序号+ACK |
+| `Listener::accept` | 真三次握手 | **首包即会话**：首个合法 datagram 的来源 addr 作为 peer |
+
+#### 5.5.4 测试要求（M1）
+
+- `ub-fabric/tests/udp_roundtrip.rs`：本机 `127.0.0.1`，一端 `listen` 一端 `dial`，互发多条消息，边界 `mtu-4`。  
+- 与 **§10.1** 的 length-prefix 测试并列，保证 UDP 与 TCP 行为一致（仅传输语义不同）。
+
+### 5.6 RoCE 数据路径（可选）：libibverbs / rdma_cm
+
+本节描述 **数据面** 可选实现（**M2 及以后** 由 `ub-transport` 真正接入）；M1 在文档与代码结构中 **预留 feature 与类型**，便于有 Mellanox / RoCE 环境时联调。
+
+#### 5.6.1 依赖与编译模型
+
+- **系统库**：`libibverbs`、**`librdmacm`**（建议用 CM 建链，避免手写 RoCE v2 GID 解析的易错路径）。  
+- **Rust 侧**：优先使用已有 FFI（如 `rdma-sys` / `ibverbs-sys` 等维护中 crate），或 `bindgen` 生成 `infiniband/verbs.h`、`rdma/rdma_cma.h` 的最小绑定；**链接参数** `-libverbs -lrdmacm -lpthread`（具体以平台为准）。  
+- **Cargo**：`ub-fabric` 增加 **optional feature** `rdma`；**默认关闭**，CI 无网卡仍可全绿。
+
+#### 5.6.2 架构取舍：verbs 与 `Session` trait 的映射
+
+RC QP 提供 **可靠有序** 的 SEND/RECV **消息边界**（每 post 一条 RECV/SEND 对应一次完成）。推荐实现策略：
+
+1. **建链**：`rdma_create_id` → `rdma_resolve_addr` / `rdma_resolve_route`（配置提供对端 IP + rdma_cm 端口）→ `rdma_connect` / `rdma_accept`。  
+2. **资源**：`pd`、`cq`（可每设备共享）、`qp`（**RC**）、注册 **pre-posted recv** 环形缓冲（深度可配置）。  
+3. **消息封装**：与 TCP/UDP 相同，在 SEND 缓冲区放 `[u32_le len][payload]`；接收侧每完成一次 RECV 交付一条 `BytesMut` 给上层。  
+4. **异步**：`ibv_poll_cq` 放在 **专用 blocking 线程**（或 `tokio::task::spawn_blocking` 轮询），通过 `tokio::sync::mpsc` 与 async 边界交互，避免在 async 任务里 busy-poll。
+
+**不在 M1 承诺**：大规模 QP、动态 MR 与 M2 MR 目录打通、多 GID 路径热切换（可作后续增强）。
+
+#### 5.6.3 与控制面的关系
+
+- **控制面**仍走 **§5.3 TCP**（或小规模实验可走 UDP fabric，但不推荐）。  
+- RoCE 仅作为 **`data.fabric`** 的一种实现，参与 **§5.7** 的选型与 fallback。
+
+### 5.7 Fabric 类型选择与 Fallback
+
+#### 5.7.1 配置（扩展 `data` 段，与 §7.1 对齐）
+
+```yaml
+data:
+  listen: "0.0.0.0:8900"
+  mtu: 1400
+
+  # 向后兼容：等价于 preferred: [udp]
+  # fabric: udp
+
+  fabric:
+    strategy: fallback          # single | fallback（M2+ 可加 parallel_probe）
+    preferred: [ rdma, tcp, udp ]   # 按顺序尝试；未启用 rdma feature 或无设备则跳过 rdma
+    dial_timeout_ms: 500        # 单次 dial / rdma_cm 建链超时
+    fallback: true              # false 时仅用 preferred 中第一个成功的类型，后续不再尝试
+
+  # 仅当启用 `ub-fabric` 的 `rdma` feature 且 preferred 含 rdma
+  rdma:
+    device: "mlx5_0"            # 或 auto：首个 ACTIVE 端口
+    gid_index: 3                # 与 `ibv_devinfo -v` 一致
+    port: 4791                  # rdma_cm 监听端口示例（与 data.listen 可分离）
+```
+
+#### 5.7.2 `FabricSelector` / `FallbackFabric`（`selector.rs`）
+
+1. **解析配置**：构造有序 `candidates`（`TcpFabric` / `UdpFabric` / 可选 `RdmacmFabric`）。无 IB 设备或 feature 未开时 **不加入** `RdmacmFabric`，并打 `WARN`。  
+2. **`FallbackFabric::dial(peer)`**：对 `preferred` 顺序依次 `dial(peer)`，单次超时 `dial_timeout_ms`；**首个成功**的 `Session` 作为 active，记录 `active_kind`（日志；M5 可暴露为 metric）。**全部失败** → `UbError::LinkDown` 或聚合 `UbError::Internal`。  
+3. **`FallbackFabric::listen(local)`**：  
+   - **M1 约定**：`listen` 使用 **`preferred` 中第一个「支持 listen 且已启用」的类型** 绑定 `data.listen`（通常 **TCP** 或 **UDP**；**RDMA CM** 使用独立 `rdma.port` 建 `rdma_bind_addr`，不与 UDP 端口复用同一 socket）。  
+   - **不对称说明**：`dial` 可 fallback 到 UDP，而 `listen` 只绑一种端口——对端必须配置为能连上该 listen 类型；多栈同时 accept 留 M2（多端口表）。
+
+4. **运行中故障与重连**：连接断开后由 **`ub-transport`（M2）** 触发重新 `dial`；可调用 `dial_with_hint(Option<last_ok_kind>)` **优先重试上次成功类型**，减少每次全链扫描。
+
+#### 5.7.3 与 FR / 总设计的一致性
+
+- **默认 UDP** 的部署：`preferred: [udp]` 或 `fabric: udp`。  
+- **RoCE 不豁免应用层 FR-REL**：若业务仍要求「至多一次 + 去重与序号」，即使底层 RC 可靠，也应在 **transport** 层保留与总设计一致的序号空间（除非单独评审决议「RC 路径简化」并改需求）。
 
 ---
 
@@ -651,9 +765,16 @@ control:
   max_connect_retries: 5
 
 data:
-  listen: "0.0.0.0:8900"    # M1 预留，不启动
-  fabric: udp
+  listen: "0.0.0.0:8900"    # M1 预留，不启动数据面业务；fabric 仍可实现并单测
   mtu: 1400
+  # 简单模式（与旧 YAML 兼容）
+  # fabric: udp
+  fabric:
+    strategy: fallback
+    preferred: [ tcp, udp ]   # M1 无 RDMA 环境：tcp 优先便于本机调试；生产数据面可改为 [rdma, tcp, udp]
+    dial_timeout_ms: 500
+    fallback: true
+  # rdma: { device: "mlx5_0", gid_index: 3, port: 4791 }   # 启用 ub-fabric/rdma feature 时取消注释
 
 heartbeat:
   interval_ms: 1000
@@ -689,7 +810,50 @@ pub struct ControlConfig {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BootstrapMode { Static, Seed }
+
+#[derive(serde::Deserialize)]
+pub struct DataConfig {
+    pub listen: String,
+    #[serde(default = "default_mtu")]
+    pub mtu: u32,
+    /// 兼容旧配置 `fabric: udp` 与新配置 `fabric: { strategy: ... }`
+    pub fabric: DataFabricUnion,
+    pub rdma: Option<RdmaConfig>,
+}
+
+fn default_mtu() -> u32 { 1400 }
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub enum DataFabricUnion {
+    Short(String),                 // "udp" / "tcp" / "rdma"
+    Detailed(DataFabricSelector),
+}
+
+#[derive(serde::Deserialize)]
+pub struct DataFabricSelector {
+    pub strategy: FabricStrategy,
+    pub preferred: Vec<String>,   // "rdma" | "tcp" | "udp"
+    pub dial_timeout_ms: u64,
+    #[serde(default = "default_fallback_enabled")]
+    pub fallback: bool,
+}
+
+fn default_fallback_enabled() -> bool { true }
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FabricStrategy { Single, Fallback }
+
+#[derive(serde::Deserialize)]
+pub struct RdmaConfig {
+    pub device: String,
+    pub gid_index: u8,
+    pub port: u16,
+}
 ```
+
+`unibusd` 在 M2 启动数据面时调用 `FabricSelector::from_data_config(&cfg.data)?` 构造 `Arc<dyn Fabric>`（或 `FallbackFabric` 包装），M1 仅解析校验配置字段。
 
 ### 7.2 启动顺序
 
@@ -799,7 +963,10 @@ async fn cmd_node_list(admin: &str) -> anyhow::Result<()> {
 
 | 问题 | 决策 | 理由 |
 |---|---|---|
-| 控制面 TCP vs UDP | TCP | 消息小（<100B），可靠性要求高，自建 ACK 无必要 |
+| 控制面 TCP vs UDP | **控制面固定 TCP** | 消息小、要可靠；不采用 UDP 控制面 |
+| 数据面 UDP fabric | M1 **完整实现** | 与 TCP 同消息边界，为 M2 默认 UDP 数据面打底；丢包由 transport 解决 |
+| 数据面 RoCE / libibverbs | **可选 feature `rdma`** | 有网卡时降低 CPU、延迟；默认关闭保证无硬件可编译 |
+| Fabric fallback | `preferred` 链 + 超时 | 先 rdma 再 tcp 再 udp 等；listen 与 dial 策略见 §5.7 |
 | Hub 星形 vs 全连接 | 两者都支持，默认全连接 | N 较小时全连接调试方便；N>10 时开 hub 减少连接数 |
 | 重复连接去重 | 小 NodeID 的一方保留 | 简单对称规则，无需额外协调 |
 | HELLO 中不携带数据面地址 | M1 不需要数据面，留 M2 补 | 避免 M1 引入未用字段 |
@@ -817,7 +984,8 @@ async fn cmd_node_list(admin: &str) -> anyhow::Result<()> {
 | 控制帧编解码 | `ub-wire/tests/` | HELLO / HEARTBEAT / MEMBER_UP 往返序列化 |
 | NodeTable CRUD | `ub-control/tests/` | upsert / mark_down / drain_dead 幂等性 |
 | 状态机转换 | `ub-control/tests/` | CONNECTING→ACTIVE→DOWN→ACTIVE（重连） |
-| Length-prefix | `ub-fabric/tests/` | 多条消息连续 send/recv，边界对齐正确 |
+| Length-prefix（TCP） | `ub-fabric/tests/` | 多条消息连续 send/recv，边界对齐正确 |
+| UDP 往返 / MTU | `ub-fabric/tests/udp_roundtrip.rs` | 见 §5.5.4；含 `mtu-4` 最大消息 |
 
 ### 10.2 集成测试（脚本）
 
@@ -862,4 +1030,5 @@ echo "M1 e2e PASS"
 | `ControlPlane::revoke_mr(...)` | `ub-control/src/lib.rs` | 广播 MR_REVOKE |
 | `ControlEvent::MrPublished` | `ub-control/src/lib.rs` | 通知 MR 目录更新 |
 | `NodeInfo::data_addr` 填充 | `ub-control/src/peer.rs` | HELLO 中带数据面地址 |
-| `UdpFabric` 完整实现 | `ub-fabric/src/udp.rs` | 数据面 UDP 会话 |
+| `ub-transport` 接入 `FabricSelector` | `ub-transport` | M2 数据面 dial 走 preferred + fallback |
+| `RdmacmFabric`（`feature = "rdma"`） | `ub-fabric/src/rdma.rs` | RoCE RC QP + 与 TCP 相同 length-prefix 消息封装 |
